@@ -249,22 +249,25 @@ func (t HttpConnectTunnel) performAuthChallengeResponse(resp *http.Response) (st
 // WARNING: this can leak a goroutine for as long as the underlying Dialer implementation takes to timeout
 // A Conn returned from a successful Dial after the context has been cancelled will be immediately closed.
 func dialContext(ctx context.Context, d proxy.Dialer, network, address string) (net.Conn, error) {
-	var (
+	type result struct {
 		conn net.Conn
-		done = make(chan struct{}, 1)
 		err  error
-	)
+	}
+	done := make(chan result, 1)
 	go func() {
-		conn, err = d.Dial(network, address)
-		close(done)
-		if conn != nil && ctx.Err() != nil {
-			conn.Close()
-		}
+		conn, err := d.Dial(network, address)
+		done <- result{conn, err}
 	}()
 	select {
 	case <-ctx.Done():
-		err = ctx.Err()
-	case <-done:
+		// The dial may still succeed: close the connection when it does.
+		go func() {
+			if r := <-done; r.conn != nil {
+				r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case r := <-done:
+		return r.conn, r.err
 	}
-	return conn, err
 }
