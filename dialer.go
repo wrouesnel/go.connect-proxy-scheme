@@ -1,27 +1,52 @@
 // Copyright 2016 Michal Witkowski. All Rights Reserved.
 // See LICENSE for licensing terms.
 
-// Package http_dialer provides HTTP(S) CONNECT tunneling net.Dialer. It allows you to
+// Package connect_proxy_scheme provides HTTP(S) CONNECT tunneling net.Dialer. It allows you to
 // establish arbitrary TCP connections (as long as your proxy allows them) through a HTTP(S) CONNECT point.
 package connect_proxy_scheme //nolint:revive
 
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
-
-	"golang.org/x/net/proxy"
-
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
+
+	"golang.org/x/net/proxy"
 )
+
+// Option configures an HttpConnectTunnel created by New.
+type Option func(*HttpConnectTunnel)
+
+// WithTLS sets the TLS configuration used to connect to an https:// proxy.
+// If config.ServerName is empty, the proxy's hostname is used. The config is
+// cloned, so it may be reused by the caller.
+func WithTLS(config *tls.Config) Option {
+	return func(t *HttpConnectTunnel) {
+		if config != nil {
+			t.tlsConfig = config.Clone()
+		}
+	}
+}
+
+// WithProxyAuth sets the proxy authorization, overriding any credentials in
+// the proxy URL.
+func WithProxyAuth(auth ProxyAuthorization) Option {
+	return func(t *HttpConnectTunnel) {
+		t.auth = auth
+	}
+}
 
 // New constructs an HttpConnectTunnel to be used a net.Dial command.
 // The first parameter is a proxy URL, for example https://foo.example.com:9090 will use foo.example.com as proxy on
-// port 9090 using TLS for connectivity.
-func New(proxyUrl *url.URL, dialer proxy.Dialer) (*HttpConnectTunnel, error) {
+// port 9090 using TLS for connectivity. Credentials in the URL (http://user:pass@proxy:3128) are sent with Basic
+// proxy authorization.
+func New(proxyUrl *url.URL, dialer proxy.Dialer, opts ...Option) (*HttpConnectTunnel, error) {
 	t := &HttpConnectTunnel{
 		parentDialer: dialer,
 		proxyScheme:  proxyUrl.Scheme,
@@ -37,6 +62,7 @@ func New(proxyUrl *url.URL, dialer proxy.Dialer) (*HttpConnectTunnel, error) {
 			t.proxyPort = "8080"
 		}
 	}
+	t.proxyAddr = net.JoinHostPort(t.proxyHost, t.proxyPort)
 
 	if proxyUrl.User != nil {
 		username := proxyUrl.User.Username()
@@ -44,9 +70,24 @@ func New(proxyUrl *url.URL, dialer proxy.Dialer) (*HttpConnectTunnel, error) {
 		t.auth = AuthBasic(username, password)
 	}
 
+	for _, opt := range opts {
+		opt(t)
+	}
+
+	if t.proxyScheme == "https" {
+		if t.tlsConfig == nil {
+			t.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if t.tlsConfig.ServerName == "" {
+			t.tlsConfig.ServerName = t.proxyHost
+		}
+	}
+
 	return t, nil
 }
 
+// ConnectProxy has the signature proxy.RegisterDialerType expects. Register it
+// for "http" and/or "https" proxy URLs.
 func ConnectProxy(proxyUrl *url.URL, dialer proxy.Dialer) (proxy.Dialer, error) {
 	return New(proxyUrl, dialer)
 }
@@ -61,26 +102,43 @@ type HttpConnectTunnel struct {
 	proxyHost    string
 	proxyPort    string
 	proxyPath    string
+	proxyAddr    string
 	auth         ProxyAuthorization
+	tlsConfig    *tls.Config
 }
 
 func (t HttpConnectTunnel) dialProxy(ctx context.Context) (net.Conn, error) {
-	// TODO: TLS proxy support
+	var (
+		conn net.Conn
+		err  error
+	)
 	if f, ok := t.parentDialer.(proxy.ContextDialer); ok {
-		return f.DialContext(ctx, "tcp", net.JoinHostPort(t.proxyHost, t.proxyPort))
+		conn, err = f.DialContext(ctx, "tcp", t.proxyAddr)
 	} else {
-		return dialContext(ctx, t.parentDialer, "tcp", net.JoinHostPort(t.proxyHost, t.proxyPort))
+		conn, err = dialContext(ctx, t.parentDialer, "tcp", t.proxyAddr)
 	}
+	if err != nil || t.tlsConfig == nil {
+		return conn, err
+	}
+
+	tlsConn := tls.Client(conn, t.tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("TLS handshake with proxy: %w", err)
+	}
+	return tlsConn, nil
 }
 
+// DialContext connects to address through the proxy. The returned
+// connection's RemoteAddr reports address (the tunnel's far end), not the
+// proxy.
 func (t HttpConnectTunnel) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
-	if network != "tcp" {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
 		return nil, fmt.Errorf("network type '%v' unsupported (only 'tcp')", network)
 	}
-	conn, err := t.dialProxy(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("http_tunnel: failed dialing to proxy: %v", err)
-	}
+
 	req := &http.Request{
 		Method: "CONNECT",
 		URL:    &url.URL{Opaque: address},
@@ -90,11 +148,12 @@ func (t HttpConnectTunnel) DialContext(ctx context.Context, network string, addr
 	if t.auth != nil && t.auth.InitialResponse() != "" {
 		req.Header.Set(hdrProxyAuthResp, t.auth.Type()+" "+t.auth.InitialResponse())
 	}
-	resp, err := t.doRoundtrip(conn, req)
+
+	conn, br, resp, err := t.dialAndRoundtrip(ctx, req)
 	if err != nil {
-		conn.Close()
 		return nil, err
 	}
+
 	// Retry request with auth, if available.
 	if resp.StatusCode == http.StatusProxyAuthRequired && t.auth != nil {
 		responseHdr, err := t.performAuthChallengeResponse(resp)
@@ -103,19 +162,58 @@ func (t HttpConnectTunnel) DialContext(ctx context.Context, network string, addr
 			return nil, err
 		}
 		req.Header.Set(hdrProxyAuthResp, t.auth.Type()+" "+responseHdr)
-		resp, err = t.doRoundtrip(conn, req)
-		if err != nil {
+		if resp.Close {
+			// The proxy is closing this connection: answer on a new one.
 			conn.Close()
-			return nil, err
+			conn, br, resp, err = t.dialAndRoundtrip(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			// Drain the challenge's body so the retry's response is read cleanly.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			resp, err = doRoundtrip(conn, br, req)
+			if err != nil {
+				conn.Close()
+				return nil, err
+			}
 		}
 	}
 
-	if resp.StatusCode != 200 {
+	// Any 2xx response to CONNECT means the tunnel is established (RFC 9110 9.3.6).
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		conn.Close()
-		return nil, fmt.Errorf("http_tunnel: failed proxying %d: %s", resp.StatusCode, resp.Status)
+		return nil, fmt.Errorf("http_tunnel: failed proxying: %s", resp.Status)
 	}
 
-	return conn, nil
+	// Clear the handshake deadline so the tunnel itself is not affected.
+	if _, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(time.Time{})
+	}
+	// br is handed over to the tunnel: anything it buffered past the response
+	// belongs to the tunnelled stream and must not be dropped.
+	return newTunnelConn(conn, br, address), nil
+}
+
+// dialAndRoundtrip dials the proxy and sends req on a new connection. The
+// connection's deadline is set from ctx, bounding the CONNECT handshake. On
+// error the connection is closed.
+func (t HttpConnectTunnel) dialAndRoundtrip(ctx context.Context, req *http.Request) (net.Conn, *bufio.Reader, *http.Response, error) {
+	conn, err := t.dialProxy(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("http_tunnel: failed dialing to proxy: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := doRoundtrip(conn, br, req)
+	if err != nil {
+		conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, br, resp, nil
 }
 
 // Dial is an implementation of net.Dialer, and returns a TCP connection handle to the host that HTTP CONNECT reached.
@@ -123,24 +221,29 @@ func (t HttpConnectTunnel) Dial(network string, address string) (net.Conn, error
 	return t.DialContext(context.Background(), network, address)
 }
 
-func (t HttpConnectTunnel) doRoundtrip(conn net.Conn, req *http.Request) (*http.Response, error) {
+func doRoundtrip(conn net.Conn, br *bufio.Reader, req *http.Request) (*http.Response, error) {
 	if err := req.Write(conn); err != nil {
-		return nil, fmt.Errorf("http_tunnel: failed writing request: %v", err)
+		return nil, fmt.Errorf("http_tunnel: failed writing request: %w", err)
 	}
-	// Doesn't matter, discard this bufio.
-	br := bufio.NewReader(conn)
-	return http.ReadResponse(br, req)
-
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return nil, fmt.Errorf("http_tunnel: failed reading response: %w", err)
+	}
+	return resp, nil
 }
 
+// performAuthChallengeResponse answers the proxy's challenge for our
+// authorization scheme. A proxy may offer several schemes, in one
+// Proxy-Authenticate header each; scheme names are case-insensitive.
 func (t HttpConnectTunnel) performAuthChallengeResponse(resp *http.Response) (string, error) {
-	respAuthHdr := resp.Header.Get(hdrProxyAuthReq)
-	if !strings.Contains(respAuthHdr, t.auth.Type()+" ") {
-		return "", fmt.Errorf("http_tunnel: expected '%v' Proxy authentication, got: '%v'", t.auth.Type(), respAuthHdr)
+	offered := resp.Header.Values(hdrProxyAuthReq)
+	for _, hdr := range offered {
+		scheme, challenge, _ := strings.Cut(strings.TrimSpace(hdr), " ")
+		if strings.EqualFold(scheme, t.auth.Type()) {
+			return t.auth.ChallengeResponse(strings.TrimSpace(challenge)), nil
+		}
 	}
-	splits := strings.SplitN(respAuthHdr, " ", 2)
-	challenge := splits[1]
-	return t.auth.ChallengeResponse(challenge), nil
+	return "", fmt.Errorf("http_tunnel: expected '%v' Proxy authentication, got: '%v'", t.auth.Type(), strings.Join(offered, ", "))
 }
 
 // WARNING: this can leak a goroutine for as long as the underlying Dialer implementation takes to timeout
