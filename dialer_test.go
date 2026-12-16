@@ -2,7 +2,7 @@ package connect_proxy_scheme_test
 
 import (
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -51,7 +51,7 @@ func (s *DialerSuite) TearDownSuite(c *C) {
 
 func (s *DialerSuite) TestServer(c *C) {
 	resp := lo.Must(http.Get(s.server.URL))
-	c.Log(string(lo.Must(ioutil.ReadAll(resp.Body))))
+	c.Log(string(lo.Must(io.ReadAll(resp.Body))))
 }
 
 func (s *DialerSuite) TestProxyDialer(c *C) {
@@ -60,7 +60,7 @@ func (s *DialerSuite) TestProxyDialer(c *C) {
 
 	client := GetHttpClient(proxyDialer)
 	resp := lo.Must(client.Get(s.server.URL))
-	c.Log(string(lo.Must(ioutil.ReadAll(resp.Body))))
+	c.Log(string(lo.Must(io.ReadAll(resp.Body))))
 }
 
 func (s *DialerSuite) TestRegisteredDialer(c *C) {
@@ -71,5 +71,5 @@ func (s *DialerSuite) TestRegisteredDialer(c *C) {
 	client := GetHttpClient(dialer.(proxy.ContextDialer))
 	resp, err := client.Get(s.server.URL)
 	c.Check(err, IsNil)
-	c.Log(string(lo.Must(ioutil.ReadAll(resp.Body))))
+	c.Log(string(lo.Must(io.ReadAll(resp.Body))))
 }
