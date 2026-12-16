@@ -322,3 +322,96 @@ type refusingDialer struct{}
 func (refusingDialer) Dial(network, addr string) (net.Conn, error) {
 	return nil, errors.New("refused " + addr)
 }
+
+// collectSink returns a loopback TCP conn and a function returning what its
+// far end received once the conn is closed.
+func collectSink(t *testing.T) (net.Conn, func() string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		ln.Close()
+		if err != nil {
+			got <- ""
+			return
+		}
+		b, _ := io.ReadAll(c)
+		c.Close()
+		got <- string(b)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, func() string { conn.Close(); return <-got }
+}
+
+func TestCopyFromTunnelIncludesBufferedBytes(t *testing.T) {
+	u := startFakeProxy(t, &fakeProxy{greeting: "greeting:"})
+	conn, err := dialWith(t, u, "target.example:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "echoed"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.(interface{ CloseWrite() error }).CloseWrite()
+
+	dst, received := collectSink(t)
+	n, err := io.Copy(dst, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if got := received(); got != "greeting:echoed" || n != int64(len(got)) {
+		t.Fatalf("copied %d bytes %q, want \"greeting:echoed\"", n, got)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestCopyFromTunnelWriteError(t *testing.T) {
+	u := startFakeProxy(t, &fakeProxy{greeting: "greeting"})
+	conn, err := dialWith(t, u, "target.example:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.(io.WriterTo).WriteTo(failingWriter{}); err == nil {
+		t.Fatal("WriteTo a failing writer succeeded")
+	}
+}
+
+func TestCopyIntoTunnel(t *testing.T) {
+	serverTLS, pool := testTLS(t)
+	for name, u := range map[string]*url.URL{
+		"tcp": startFakeProxy(t, &fakeProxy{}),
+		"tls": startFakeProxy(t, &fakeProxy{tls: serverTLS}), // *tls.Conn has no ReadFrom
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn, err := dialWith(t, u, "target.example:22", connect_proxy_scheme.WithTLS(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := io.Copy(conn, strings.NewReader("abc")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.(io.ReaderFrom).ReadFrom(io.LimitReader(strings.NewReader("def"), 3)); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.(interface{ CloseWrite() error }).CloseWrite()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			got, err := io.ReadAll(conn)
+			if err != nil || string(got) != "abcdef" {
+				t.Fatalf("echo = %q, %v; want \"abcdef\"", got, err)
+			}
+		})
+	}
+}

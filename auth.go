@@ -28,11 +28,16 @@ type ProxyAuthorization interface {
 type basicAuth struct {
 	username string
 	password string
+	encoded  string
 }
 
 // AuthBasic returns a ProxyAuthorization that implements "Basic" protocol while ignoring realm challenges.
 func AuthBasic(username string, password string) ProxyAuthorization {
-	return &basicAuth{username: username, password: password}
+	return &basicAuth{
+		username: username,
+		password: password,
+		encoded:  base64.StdEncoding.EncodeToString([]byte(username + ":" + password)),
+	}
 }
 
 func (b *basicAuth) Type() string {
@@ -50,6 +55,5 @@ func (b *basicAuth) ChallengeResponse(challenge string) string {
 }
 
 func (b *basicAuth) authString() string {
-	resp := b.username + ":" + b.password
-	return base64.StdEncoding.EncodeToString([]byte(resp))
+	return b.encoded
 }

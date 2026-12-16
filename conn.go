@@ -3,6 +3,7 @@ package connect_proxy_scheme //nolint:revive
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 )
@@ -12,14 +13,16 @@ import (
 // and reports the tunnel's far end as its RemoteAddr.
 type tunnelConn struct {
 	net.Conn
-	r      *bufio.Reader // nil once drained
-	remote net.Addr
+	r       *bufio.Reader // nil once drained
+	address string
 }
 
 func newTunnelConn(conn net.Conn, br *bufio.Reader, address string) *tunnelConn {
-	c := &tunnelConn{Conn: conn, remote: targetAddr(address)}
+	c := &tunnelConn{Conn: conn, address: address}
 	if br.Buffered() > 0 {
 		c.r = br
+	} else {
+		putReader(br)
 	}
 	return c
 }
@@ -34,9 +37,38 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+// WriteTo lets io.Copy from the tunnel use the connection's fast paths (such
+// as splice(2) between TCP sockets on Linux), which wrapping it would
+// otherwise hide. Buffered bytes from the handshake are written first.
+func (c *tunnelConn) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	if c.r != nil {
+		if n := c.r.Buffered(); n > 0 {
+			buf, _ := c.r.Peek(n)
+			m, err := w.Write(buf)
+			written += int64(m)
+			_, _ = c.r.Discard(m)
+			if err != nil {
+				return written, err
+			}
+		}
+		c.r = nil
+	}
+	n, err := io.Copy(w, c.Conn)
+	return written + n, err
+}
+
+// ReadFrom lets io.Copy into the tunnel use the connection's fast paths.
+func (c *tunnelConn) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(c.Conn, r)
+}
+
 // RemoteAddr returns the address that was dialled through the proxy.
 func (c *tunnelConn) RemoteAddr() net.Addr {
-	return c.remote
+	return targetAddr(c.address)
 }
 
 // ProxyAddr returns the address of the proxy the tunnel runs through.
